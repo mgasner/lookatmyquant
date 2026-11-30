@@ -233,6 +233,34 @@ class TestInklingSplit(unittest.TestCase):
                 # Cloned state remains independent and reproduces the same suffix
                 suffix = np.concatenate([mem.apply_np(h[t : t + 1], ids[t : t + 1], cloned) for t in range(8, len(ids))], axis=0)
                 self.assertLess(float(np.max(np.abs(suffix - out_full[8:]))), 1e-6)
+
+                # Multi-turn: a single chunk spanning two model turns must match token-by-token processing
+                mt_ids = ids + [TOK_END_MSG, TOK_MSG_USER, TOK_CONTENT_TEXT, 70, 80, TOK_END_MSG, TOK_MSG_MODEL, TOK_CONTENT_TEXT, 90]
+                h_mt = rng.standard_normal((len(mt_ids), H)).astype(np.float32)
+                out_mt_full = mem.apply_np(h_mt, mt_ids, L18State(H))
+                st_step = L18State(H)
+                out_mt_step = np.concatenate(
+                    [mem.apply_np(h_mt[t : t + 1], mt_ids[t : t + 1], st_step) for t in range(len(mt_ids))], axis=0,
+                )
+                self.assertLess(float(np.max(np.abs(out_mt_full - out_mt_step))), 1e-6)
+
+                # Batched tap: each sequence's rows use that sequence's own state
+                from types import SimpleNamespace
+
+                from runtime_mlx.inkling.batch import _apply_l18_batched
+
+                K = 3
+                seqs = [SimpleNamespace(l18_state=None), SimpleNamespace(l18_state=None)]
+                ref_states = [L18State(H), L18State(H)]
+                streams = [mt_ids, ids + [TOK_END_MSG] * (len(mt_ids) - len(ids))]
+                for t0 in range(0, len(mt_ids) - K + 1, K):
+                    rows = [rng.standard_normal((K, H)).astype(np.float32) for _ in seqs]
+                    ids_b = [streams[b][t0 : t0 + K] for b in range(2)]
+                    got = np.array(_apply_l18_batched(
+                        mem, mx.array(np.concatenate(rows)), ids_b[0] + ids_b[1], seqs, K,
+                    ))
+                    want = np.concatenate([mem.apply_np(rows[b], ids_b[b], ref_states[b]) for b in range(2)])
+                    self.assertLess(float(np.max(np.abs(got - want))), 1e-6)
             finally:
                 mem.close()
 
@@ -257,15 +285,6 @@ class TestInklingSplit(unittest.TestCase):
             self.assertEqual(info["split_format"], "inkling2-split-v2")
             self.assertEqual(info["kept_experts"], 1059)
             self.assertTrue(info["has_l18_memory"])
-
-    def test_batch_scheduler_rejects_split_models(self) -> None:
-        from types import SimpleNamespace
-
-        from runtime_mlx.inkling import ContinuousBatchScheduler
-
-        model = SimpleNamespace(split=object(), cfg=SimpleNamespace())
-        with self.assertRaisesRegex(ValueError, "flash-split"):
-            ContinuousBatchScheduler(model, auto_start=False)
 
 
 if __name__ == "__main__":

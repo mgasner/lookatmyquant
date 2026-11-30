@@ -751,6 +751,8 @@ class L18FlashMemory:
         tok_mask = np.zeros((T, 1), dtype=np.float32)
         gen_mask = np.zeros((T, 1), dtype=np.float32)
         think_mask = np.zeros((T, 1), dtype=np.float32)
+        # Prompt anchor in effect at each row; a multi-turn chunk can switch anchors mid-chunk.
+        row_prompt_e: list[np.ndarray | None] = [None] * T
         bytes_read = 0
 
         for j, tid in enumerate(input_ids):
@@ -785,6 +787,8 @@ class L18FlashMemory:
                         state.in_thinking = False
                     if state.in_thinking and not is_spec:
                         think_mask[j, 0] = 1.0
+            if gen_mask[j, 0] > 0.0:
+                row_prompt_e[j] = state.cached_prompt_e
 
         def _scalar(key: str) -> float:
             return float(np.asarray(self.ram[key], dtype=np.float32).reshape(-1)[0])
@@ -806,13 +810,15 @@ class L18FlashMemory:
         gamma = _scalar("pkm.film_scale") * np.tanh(e @ self.ram["pkm.w_gamma"].T)
         delta = (alpha_t * _scalar("pkm.out_scale")) * (v + gamma * h)
 
-        if state.cached_prompt_e is not None and float(gen_mask.sum()) > 0.0:
-            e_p = state.cached_prompt_e[None, :]
+        has_p = np.array([[0.0 if e is None else 1.0] for e in row_prompt_e], dtype=np.float32)
+        if float((gen_mask * has_p).sum()) > 0.0:
+            zero_e = np.zeros((self.emb_dim,), dtype=np.float32)
+            e_p = np.stack([zero_e if e is None else e.astype(np.float32) for e in row_prompt_e])
             gp_q = self._rms_norm(h @ self.ram["pkm.w_gate_prompt"].T)
             gp_k = self._rms_norm(e_p)
             g_pr = (gp_q * gp_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + _scalar("pkm.prompt_gate_bias")
             alpha_p = np.maximum(np.tanh(g_pr) - m_p, 0.0) / max(1e-4, 1.0 - m_p)
-            alpha_p = alpha_p * tok_mask * gen_mask
+            alpha_p = alpha_p * tok_mask * gen_mask * has_p
             vp = e_p @ self.ram["pkm.w_v_prompt"].T
             gp = _scalar("pkm.prompt_film_scale") * np.tanh(e_p @ self.ram["pkm.w_gamma_prompt"].T)
             delta = delta + (alpha_p * _scalar("pkm.prompt_out_scale")) * (vp + gp * h)

@@ -765,8 +765,17 @@ class Engine:
             log("note: falling back to --max-batch 1 because --prompt-cache-dir is active")
             req_max_batch = 1
         if req_max_batch > 1 and getattr(self.m, "split", None) is not None:
-            log("note: falling back to --max-batch 1 because flash-split models do not support batched serving")
-            req_max_batch = 1
+            from .inkling.batch import SPLIT_MAX_BATCH
+
+            if os.environ.get("LAMQ_SPLIT_BATCH") == "1":
+                # Correct but not yet faster: per-sequence MoE dispatch and cold-expert LRU thrash dominate at B > 1.
+                if req_max_batch > SPLIT_MAX_BATCH:
+                    log(f"note: flash-split model, capping --max-batch at {SPLIT_MAX_BATCH}")
+                    req_max_batch = SPLIT_MAX_BATCH
+                log("note: experimental flash-split batching (LAMQ_SPLIT_BATCH=1), prefix cache and DSpark disabled")
+            else:
+                log("note: flash-split model, serving single-stream (set LAMQ_SPLIT_BATCH=1 for experimental batching)")
+                req_max_batch = 1
         if req_max_batch > 1 and self.m.cfg.use_fast_metal:
             self.prompt_cache = None
             allow_pfx = (
@@ -1765,7 +1774,7 @@ def serve(args: argparse.Namespace) -> int:
             if not args.no_warmup:
                 engine.warmup()
             address = f"[{args.host}]" if ":" in args.host else args.host
-            batch_note = f", max_batch {args.max_batch}" if getattr(engine, "scheduler", None) is not None else ""
+            batch_note = f", max_batch {engine.scheduler.max_batch}" if getattr(engine, "scheduler", None) is not None else ""
             log(f"serving {model_id!r} on http://{address}:{srv.server_port}/v1 (context {args.context}, "
                 f"reasoning_effort {args.reasoning_effort}, temp {args.temp}{batch_note})")
             if args.ui and loopback:

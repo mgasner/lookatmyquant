@@ -69,6 +69,7 @@ from .model import (
     _msg_3x_split_h_compiled,
     rms_norm,
 )
+from .split import L18State
 from .nested_kv_kernels import (
     gqa_paged_nested_coarse_score,
     gqa_paged_nested_sdpa_fast,
@@ -84,6 +85,31 @@ def _block_hash(parent_hash: bytes, block_tokens: tuple[int, ...]) -> bytes:
     h.update(parent_hash)
     h.update(np.asarray(block_tokens, dtype=np.int32).tobytes())
     return h.digest()
+
+
+# Flash-split models stream cold experts from disk and are sized for small-RAM devices.
+SPLIT_MAX_BATCH = 4
+
+
+def _is_split(model: Any) -> bool:
+    """True for memory-and-disk flash-split models (`split.json`), whose MoE and L18 memory need host-side paths."""
+    return getattr(model, "split", None) is not None
+
+
+def _split_pool_kwargs(max_batch: int, prefill_step: int = 512) -> dict[str, Any]:
+    """Small-RAM `PagedInklingPool` sizing for flash-split models.
+
+    The default 96 initial sliding blocks cost ~1 GB across 40 sliding visits, which on an 8 GB device evicts the page
+    cache that serves cold-expert reads. One sequence needs at most the 18-block window plus one prefill chunk.
+    """
+    per_seq_s = _MAX_SLIDING_BLOCKS + (prefill_step + PAGED_BLOCK_SIZE - 1) // PAGED_BLOCK_SIZE + 1
+    return dict(
+        init_global_blocks=32,
+        init_sliding_blocks=per_seq_s,
+        max_sliding_blocks=per_seq_s * max(1, max_batch),
+        max_conv_slots=max(8, 2 * max(1, max_batch)),
+        enable_prefix_cache=False,
+    )
 
 
 @dataclass
@@ -1006,6 +1032,8 @@ class BatchSequence:
         self._spec_batch_info: Any = None
         self._last_drafter_snap_hash: bytes = b""
         self.drafter_state: dict[str, Any] | None = None
+        # Stage-2 L18 flash-memory state for flash-split models (created on first use in `forward_batched`)
+        self.l18_state: L18State | None = None
 
         # Zero-copy prefix cache match!
         conv_snap: list[list[mx.array]] | None = None
@@ -1260,6 +1288,18 @@ def _prepare_batch_meta(pool: PagedInklingPool, seqs: list[BatchSequence], K: in
     )
 
 
+def _apply_l18_batched(l18_mem: Any, h: mx.array, ids_host: list[int], seqs: list[BatchSequence], K: int) -> mx.array:
+    """Apply the Stage-2 L18 flash-memory tap to each sequence's `K` rows with that sequence's own causal state."""
+    mx.eval(h)
+    h_np = np.array(h.astype(mx.float32))
+    parts = []
+    for b, s in enumerate(seqs):
+        if s.l18_state is None:
+            s.l18_state = L18State(l18_mem.hidden_size)
+        parts.append(l18_mem.apply_np(h_np[b * K : (b + 1) * K], ids_host[b * K : (b + 1) * K], s.l18_state))
+    return mx.array(np.concatenate(parts, axis=0)).astype(h.dtype)
+
+
 def forward_batched(
     model: Inkling2LoopPackedMLX,
     token_ids: mx.array | Sequence[int],
@@ -1283,6 +1323,17 @@ def forward_batched(
     T = B * K
     ids_mx = token_ids if isinstance(token_ids, mx.array) else mx.array(np.asarray(token_ids, dtype=np.int32))
     ids_mx = ids_mx.reshape(1, T)
+    split_mode = _is_split(model)
+    l18_mem = getattr(model, "l18_memory", None) if split_mode else None
+    ids_host: list[int] = []
+    if split_mode:
+        # L18 state is causal per sequence; prefix reuse and speculative verify would skip or over-advance it.
+        if record_spec:
+            raise ValueError("speculative verify (record_spec) is not supported for flash-split models")
+        if pool.enable_prefix_cache:
+            raise ValueError("prefix caching must be disabled in PagedInklingPool for flash-split models")
+        if l18_mem is not None:
+            ids_host = [int(x) for x in np.array(ids_mx).reshape(-1).tolist()]
     meta = _prepare_batch_meta(pool, seqs, K)
 
     slot_ids_mx = mx.array(np.asarray([s.conv_slot for s in seqs], dtype=np.int32))
@@ -1468,6 +1519,24 @@ def forward_batched(
             h_mlp_f16, x_rot_gu = msg_blend_norm_rht_fast(h_m, msgs[3], fg_mg, L.post_attn_ln, L.moe.gu_signs_in)
 
         moe = L.moe
+        if split_mode:
+            # Same routing + hot/cold expert dispatch as the serial path, run per sequence so rows match it exactly.
+            h_mlp_f32 = h_mlp_f16.astype(mx.float32)
+            if B == 1:
+                mlp_out = moe._forward_flat(h_mlp_f32, x_rot_pre=x_rot_gu)
+            else:
+                mlp_out = mx.concatenate(
+                    [moe._forward_flat(h_mlp_f32[b * K : (b + 1) * K], x_rot_pre=x_rot_gu[b * K : (b + 1) * K]) for b in range(B)],
+                    axis=0,
+                )
+            pm_prev = _gather_conv(c_slot, 3)
+            if single_pf:
+                out, new_pm = short_conv4_res_fused(pm_prev, mlp_out, L.post_mlp_conv_w, K, 2304, residual=residual)
+            else:
+                out, new_pm = short_conv4_res_batched(pm_prev, mlp_out, L.post_mlp_conv_w, B, K, 2304, residual=residual)
+            _scatter_conv(c_slot, 3, new_pm)
+            return out
+
         logits_f16 = h_mlp_f16 @ moe.router_w_f16.T
         dyn = (cfg.moe_k_max < 8) or (cfg.moe_ratio_thr > 0.0)
         if 2 <= T <= 32:
@@ -1586,6 +1655,8 @@ def forward_batched(
             captured[visit] = h
         L = model.layers[i]
         new_h = _run_layer(L, h, blocks_cat, n_blocks, i)
+        if l18_mem is not None and i == l18_mem.layer_idx:
+            new_h = _apply_l18_batched(l18_mem, new_h, ids_host, seqs, K)
         if L.is_block_boundary:
             blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
             n_blocks += 1
@@ -1768,8 +1839,13 @@ def generate_batch(
 ) -> list[list[int]]:
     """Generate completions for `len(prompts)` prompts concurrently on one `Inkling2LoopPackedMLX`."""
     own_pool = pool is None
+    if _is_split(model):
+        drafter = None
     if pool is None:
-        pool = PagedInklingPool(model.cfg)
+        pool = (
+            PagedInklingPool(model.cfg, **_split_pool_kwargs(len(prompts), prefill_step))
+            if _is_split(model) else PagedInklingPool(model.cfg)
+        )
 
     t0 = time.perf_counter()
     seqs = [
@@ -1997,9 +2073,13 @@ class ContinuousBatchScheduler:
         enable_prefix_cache: bool = True,
         auto_start: bool = True,
     ):
-        if getattr(model, "split", None) is not None:
-            # Batched kernels need resident unified MoE weights and cannot carry per-request L18 flash-memory state.
-            raise ValueError("ContinuousBatchScheduler does not support flash-split (split.json) models; use single-stream generation")
+        split_mode = _is_split(model)
+        if split_mode:
+            # L18 flash-memory state is per sequence and causal: prefix reuse and DSpark verify would corrupt it.
+            max_batch = min(int(max_batch), SPLIT_MAX_BATCH)
+            enable_prefix_cache = False
+            dspark_max_batch = 0
+        self.split_mode = split_mode
         self.model = model
         self.drafter = drafter
         self.eos_id = int(eos_id)
@@ -2016,15 +2096,23 @@ class ContinuousBatchScheduler:
             else (2048 if model.cfg.global_kv_mode == "fp8"
                   else (1056 if model.cfg.global_kv_mode == "nested" else 2176))
         )
-        max_g_blks = max(4096, min(65536, headroom // (PAGED_BLOCK_SIZE * n_g_pools * b_per_tok)))
-        max_s_blks = max(2048, self.max_batch * 24)
-        self.pool = PagedInklingPool(
-            model.cfg,
-            max_global_blocks=max_g_blks,
-            max_sliding_blocks=max_s_blks,
-            max_conv_slots=max(64, self.max_batch * 2),
-            enable_prefix_cache=enable_prefix_cache,
-        )
+        if split_mode:
+            # Real working-set headroom only (no 4 GB floor): KV growth beyond it swaps and starves cold-expert reads.
+            free_ws = int((dev_lim - mx.get_active_memory()) * 0.55) if dev_lim > 0 else (1 << 30)
+            max_g_blks = max(64, min(65536, free_ws // (PAGED_BLOCK_SIZE * n_g_pools * b_per_tok)))
+            self.pool = PagedInklingPool(
+                model.cfg, max_global_blocks=max_g_blks, **_split_pool_kwargs(self.max_batch, self.prefill_step),
+            )
+        else:
+            max_g_blks = max(4096, min(65536, headroom // (PAGED_BLOCK_SIZE * n_g_pools * b_per_tok)))
+            max_s_blks = max(2048, self.max_batch * 24)
+            self.pool = PagedInklingPool(
+                model.cfg,
+                max_global_blocks=max_g_blks,
+                max_sliding_blocks=max_s_blks,
+                max_conv_slots=max(64, self.max_batch * 2),
+                enable_prefix_cache=enable_prefix_cache,
+            )
 
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
