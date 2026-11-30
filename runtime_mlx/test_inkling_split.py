@@ -258,6 +258,15 @@ class TestInklingSplit(unittest.TestCase):
             self.assertEqual(info["kept_experts"], 1059)
             self.assertTrue(info["has_l18_memory"])
 
+    def test_batch_scheduler_rejects_split_models(self) -> None:
+        from types import SimpleNamespace
+
+        from runtime_mlx.inkling import ContinuousBatchScheduler
+
+        model = SimpleNamespace(split=object(), cfg=SimpleNamespace())
+        with self.assertRaisesRegex(ValueError, "flash-split"):
+            ContinuousBatchScheduler(model, auto_start=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1997,6 +1997,9 @@ class ContinuousBatchScheduler:
         enable_prefix_cache: bool = True,
         auto_start: bool = True,
     ):
+        if getattr(model, "split", None) is not None:
+            # Batched kernels need resident unified MoE weights and cannot carry per-request L18 flash-memory state.
+            raise ValueError("ContinuousBatchScheduler does not support flash-split (split.json) models; use single-stream generation")
         self.model = model
         self.drafter = drafter
         self.eos_id = int(eos_id)

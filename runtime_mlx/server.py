@@ -764,6 +764,9 @@ class Engine:
         if req_max_batch > 1 and cache_dir:
             log("note: falling back to --max-batch 1 because --prompt-cache-dir is active")
             req_max_batch = 1
+        if req_max_batch > 1 and getattr(self.m, "split", None) is not None:
+            log("note: falling back to --max-batch 1 because flash-split models do not support batched serving")
+            req_max_batch = 1
         if req_max_batch > 1 and self.m.cfg.use_fast_metal:
             self.prompt_cache = None
             allow_pfx = (
